@@ -85,9 +85,14 @@ class RawTrack:
     def __init__(self, tid):
         self.tid = tid; self.rows = []; self.piece = []; self.d = 0; self.ext = 0; self.k = 0
         self.crops = {}; self.stride = 1; self.nc = 0
+        # rows · piece 의 numpy 사본 (Counter.piece_tables 가 매 프레임 pandas 표를 새로 만들지 않게)
+        self.A = np.empty((64, 7)); self.P = np.empty(64, np.int64)
 
     def add(self, row, thr):
         self.rows.append(row); self.piece.append(self.k); i = len(self.rows) - 1
+        if i >= len(self.A):
+            self.A = np.concatenate([self.A, np.empty_like(self.A)]); self.P = np.concatenate([self.P, np.empty_like(self.P)])
+        self.A[i] = row; self.P[i] = self.k
         xs = lambda j: (self.rows[j][3] + self.rows[j][5]) / 2
         if i == 0: return
         # 박스 모양(가로/세로)이 1.8배 넘게 급변 → 추적 id 가 다른 물체(램프 벽면 등)로 넘어간 것 → 새 조각.
@@ -96,7 +101,7 @@ class RawTrack:
         p, q = self.rows[i - 1], self.rows[i]
         ar = lambda r: max(1.0, r[5] - r[3]) / max(1.0, r[6] - r[4])
         if max(ar(p) / ar(q), ar(q) / ar(p)) > AR_JUMP:
-            self.k += 1; self.piece[i] = self.k; self.d = 0; self.ext = i
+            self.k += 1; self.piece[i] = self.k; self.P[i] = self.k; self.d = 0; self.ext = i
             return
         x = xs(i)
         if self.d == 0:
@@ -105,6 +110,7 @@ class RawTrack:
         elif abs(x - xs(self.ext)) >= thr:
             self.k += 1
             for j in range(self.ext + 1, i + 1): self.piece[j] = self.k
+            self.P[self.ext + 1:i + 1] = self.k
             self.d = -self.d; self.ext = i
 
     def pid(self, k): return self.tid + 1000000 * k
@@ -247,16 +253,22 @@ class MarkWorker(threading.Thread):
 class ReplayGuard:
     """RTSP 재접속·버퍼 재전송으로 몇 초 전 영상이 다시 들어오면 그 구간을 추적·카운트에서 뺀다 (재인코딩 수준으로 거의 같은 프레임만)."""
     def __init__(self, fps, buf_s=5.0, min_age_s=0.5, motion=1.0, rel=0.2, absd=0.6, k=3):
+        """fps 는 check() 가 불리는 빈도 (처리 fps 를 고정했으면 그 값)."""
         self.n = max(2, int(buf_s * fps)); self.min_age = max(1, int(min_age_s * fps)); self.motion = motion; self.rel = rel; self.abs = absd; self.k = k
-        self.B = np.zeros((self.n, 90, 160), np.float32); self.cnt = 0; self.prev = None; self.run = 0; self.miss = 0; self.on = False; self.segments = 0
+        # 흑백 축소 영상은 0~255 정수 → uint8 로 두고 정수 합으로 평균 (예전 float32 평균과 같은 값, 버퍼 복사·할당 없음)
+        self.B = np.zeros((self.n, 90, 160), np.uint8); self.W1 = np.empty_like(self.B); self.W2 = np.empty_like(self.B)
+        self.cnt = 0; self.prev = None; self.run = 0; self.miss = 0; self.on = False; self.segments = 0
 
     def check(self, img):
-        g = cv2.cvtColor(cv2.resize(img[::4, ::4], (160, 90), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY).astype(np.float32)
-        mot = float(np.abs(g - self.prev).mean()) if self.prev is not None else 0.0
+        # INTER_NEAREST 1/4 축소 = img[::4, ::4] 와 같은 픽셀 (띄엄띄엄 복사보다 2.6배 빠름)
+        q = cv2.resize(img, (img.shape[1] // 4, img.shape[0] // 4), interpolation=cv2.INTER_NEAREST) if img.shape[0] % 4 == 0 and img.shape[1] % 4 == 0 else img[::4, ::4]
+        g = cv2.cvtColor(cv2.resize(q, (160, 90), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY)
+        mot = float(cv2.absdiff(g, self.prev).sum(dtype=np.int64)) / g.size if self.prev is not None else 0.0
         match = False; m = min(self.cnt, self.n)
         if (mot > self.motion or self.on) and m > self.min_age:
             ages = np.arange(self.min_age, m + 1); idx = (self.cnt - ages) % self.n
-            best = float(np.abs(self.B[idx] - g).mean((1, 2)).min())
+            np.maximum(self.B, g, out=self.W1); np.minimum(self.B, g, out=self.W2); np.subtract(self.W1, self.W2, out=self.W1)  # |B - g|
+            best = float(self.W1.reshape(self.n, -1).sum(1, dtype=np.int64)[idx].min()) / g.size
             match = best < (self.abs if self.on else min(self.abs, self.rel * mot))
         if match:
             self.run += 1; self.miss = 0
@@ -302,7 +314,8 @@ class Counter:
         if self.mark_trt and self.k > 8:  # 표식 엔진은 한 번에 최대 8장
             log(f"crops_per_vehicle {self.k} → 8 (TensorRT 표식 엔진 최대 배치)"); self.k = 8
         self.mw = MarkWorker(mm, p["mark_conf"], p["mark_min_crops"], self.device, self.half); self.mw.start()
-        self.rg = ReplayGuard(fps) if cfg.get("replay_guard", True) else None
+        pf = cfg.get("process_fps")
+        self.rg = ReplayGuard(min(fps, pf) if pf else fps) if cfg.get("replay_guard", True) else None  # check() 는 처리 프레임마다
 
         self.raw = {}; self.consumed = set(); self.events = []; self.lock = threading.Lock()
         self.emitted = {}; self.pending = []; self.n_events = 0; self.last_fi = None; self.kalman_gap = cfg.get("kalman_gap", True); self.det_lat = []; self.proc = 0; self.replay_skipped = 0
@@ -345,6 +358,28 @@ class Counter:
                 vis.append((tid, (x1, y1, x2, y2), self.emitted.get(rt.pid(rt.k))))
         self.evaluate(fi)
         return vis
+
+    def piece_tables(self):
+        """(T, alive): pieces_df() → track_table() 과 같은 결과를 numpy 로 바로 만든다 (매 프레임 pandas 표·groupby 를 안 함).
+        T 는 조각 id 오름차순 (groupby 와 같은 순서 — build_chains 의 동률 처리 순서가 같아야 함)."""
+        T = {}; alive = set()
+        for rt in self.raw.values():
+            n = len(rt.rows)
+            if n == 0: continue
+            A, P = rt.A[:n], rt.P[:n]
+            if n > 300:  # pieces_df 와 같은 솎기
+                sel = np.r_[0:10, np.linspace(10, n - 151, 100).astype(int), n - 150:n]; A, P = A[sel], P[sel]
+            for k in np.unique(P).tolist():
+                pid = rt.pid(k)
+                if pid in self.consumed: continue
+                alive.add(pid)
+                a = A[P == k]; a = a[(a[:, 6] - a[:, 4]) >= self.min_h]
+                if len(a) < 2: continue
+                f = a[:, 0].astype(np.int64); p = np.column_stack(((a[:, 3] + a[:, 5]) / 2, a[:, 6]))
+                kk = min(5, len(a) - 1)
+                T[pid] = dict(f=f, p=p, x1=a[:, 3].copy(), f0=f[0], f1=f[-1],
+                              v_end=(p[-1] - p[-1 - kk]) / max(1, f[-1] - f[-1 - kk]), v_start=(p[kk] - p[0]) / max(1, f[kk] - f[0]))
+        return {k: T[k] for k in sorted(T)}, alive
 
     def pieces_df(self):
         rows = []
@@ -429,12 +464,10 @@ class Counter:
         if self.on_decision: self.on_decision(ev)
 
     def evaluate(self, now_f, flush=False):
-        df = self.pieces_df()
-        if df.empty: return
-        T = track_table(df, self.min_h)
+        T, alive = self.piece_tables()
+        if not alive: return
         chains = build_chains(T, self.max_gap * self.fps, self.link_r, (self.side, self.occl_gap * self.fps, self.occl_r), self.still, self.occl_min_dx)
         wait_f = (max(self.max_gap, self.occl_gap) + self.finalize) * self.fps
-        alive = set(df.tid.unique())
         for c in chains:
             done = [self.emitted[t] for t in c if t in self.emitted]
             if done:
@@ -458,7 +491,7 @@ class Counter:
         for pid in alive - set(T):
             rt = self.raw[pid % 1000000]
             if flush or rt.rows[-1][0] < now_f - wait_f: self.consumed.add(pid)
-        for tid in [t for t, rt in self.raw.items() if all(rt.pid(k) in self.consumed for k in set(rt.piece))]:
+        for tid in [t for t, rt in self.raw.items() if all(rt.pid(k) in self.consumed for k in range(rt.k + 1))]:  # 조각 번호는 0..k 가 모두 남아 있음
             del self.raw[tid]
         # 오래된 기록 정리 (장시간 운용 시 메모리)
         if len(self.events) > 5000:

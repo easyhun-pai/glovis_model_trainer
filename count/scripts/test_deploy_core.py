@@ -7,6 +7,12 @@
   D4 폭 0 박스에서 0 나누기 없음                                              (LOW-7)
   D5 자정 넘김: 상태 갱신만으로 '오늘'이 바뀌고, 통과 날짜 기준으로 센다           (LOW-8)
   D6 [--gpu] 깨진 TensorRT 엔진 → PyTorch 로 넘어가고 엔진은 .bad 로 치움          (MEDIUM-3)
+  D7 처리 fps 고정: 카메라 fps 중 정해진 비율만, 프레임 번호 기준으로 고른다.
+     안 고른 프레임은 '버린 프레임'에 안 세고, 클립 버퍼에는 모두 들어간다
+  D8 [ffmpeg 있으면] FFmpeg 디코더는 프레임 복제·버림을 끈다 (passthrough) — 끄지 않으면
+     260818 s1 에서 21942장 중 61장이 어긋나 20분 뒤 이벤트 시각이 10초 넘게 밀렸다
+  D9 통과 판정 입력(piece_tables, numpy)이 예전 pandas 경로(pieces_df → track_table)와 같다
+     (300행 넘는 트랙 솎기 · 확정 조각 제외 · min_h 필터 · 조각 분리 · 조각 순서). ReplayGuard uint8 판정 = float32 판정
 """
 import datetime as dt
 import queue
@@ -21,6 +27,7 @@ import numpy as np
 APP = Path(__file__).resolve().parents[1] / "deploy" / "app"
 sys.path.insert(0, str(APP))
 import core  # noqa: E402
+import ffdec  # noqa: E402
 import count_live  # noqa: E402
 import storage  # noqa: E402
 
@@ -138,6 +145,81 @@ def d6():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def d7():
+    """20fps 영상 60장, process_fps 10 → 30장 처리. 소비자가 느려 버린 프레임과 구분."""
+    import cv2
+    sel = [ffdec.FrameSelector(20, 14), ffdec.FrameSelector(15, 10), ffdec.FrameSelector(20, None), ffdec.FrameSelector(15, 30)]
+    picks = [sum(s.take(i) for i in range(300)) for s in sel]
+    sel_ok = picks == [210, 200, 300, 300] and ffdec.FrameSelector(20, 14).take(0)
+    tmp = Path(tempfile.mkdtemp()); vid = tmp / "t.avi"
+    w = cv2.VideoWriter(str(vid), cv2.VideoWriter_fourcc(*"MJPG"), 20, (320, 240))
+    for i in range(60): w.write(np.full((240, 320, 3), i * 4, np.uint8))
+    w.release()
+
+    class Buf:
+        def __init__(self): self.n = 0
+        def put(self, fi, img): self.n += 1
+    st = count_live.Stream(str(vid), None, file_realtime=False, decoder="opencv", process_fps=10)
+    st.buf = Buf(); st.go.set(); st.start(); got = []
+    while True:
+        try: x = st.get(2.0)
+        except StopIteration: break
+        if x is not None: got.append(x[0])
+    st.join(5); shutil.rmtree(tmp, ignore_errors=True)
+    fis_ok = all(f % 2 == 0 for f in got) and st.skipped == 30 and st.received == 60 and st.buf.n == 60
+    no_drop_mix = st.dropped + len(got) == 30  # 처리 대상 30장 = 처리한 것 + 소비자가 늦어 버린 것
+    return sel_ok and fis_ok and no_drop_mix, dict(picks=picks, processed=len(got), skipped=st.skipped, dropped=st.dropped, buffered=st.buf.n)
+
+
+def d8():
+    ff, _ = ffdec.ffmpeg_path()
+    if ff is None: return None
+    a = ffdec._passthrough_args(ff)
+    return a[-1] == "passthrough", a
+
+
+def d9():
+    rng = np.random.default_rng(0); C = stub_counter()
+    for tid in range(1, 9):
+        rt = C.raw[tid] = core.RawTrack(tid); n = int(rng.integers(5, 700)); x = float(rng.uniform(0, 2000)); v = float(rng.choice([-30, 30]))
+        for i in range(n):
+            if rng.random() < 0.02: v = -v  # 방향 뒤집힘 → 조각 분리
+            x += v + rng.normal(0, 3); h = float(rng.uniform(100, 400)); w = h * (3.5 if rng.random() < 0.01 else 1.6)  # 가끔 모양 급변
+            rt.add((i * 2 + tid, 2, 0.9, x, 900 - h, x + w, 900.0), C.split_x)
+    for rt in list(C.raw.values())[::3]: C.consumed.add(rt.pid(0))
+    df = C.pieces_df(); T0 = core.track_table(df, C.min_h); a0 = set(int(t) for t in df.tid.unique())
+    T1, a1 = C.piece_tables()
+    same = list(T0) == list(T1) and a0 == a1 and all(
+        all(np.array_equal(np.asarray(T0[k][f]), np.asarray(T1[k][f])) for f in ("f", "p", "x1", "f0", "f1", "v_end", "v_start")) for k in T0)
+    # ReplayGuard: float32(예전) 과 uint8(지금) 결과 — 무작위 영상 + 같은 프레임 반복 구간
+    class Old(core.ReplayGuard):
+        def check(self, img):
+            g = cv2.cvtColor(cv2.resize(img[::4, ::4], (160, 90), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY).astype(np.float32)
+            mot = float(np.abs(g - self.prev).mean()) if self.prev is not None else 0.0
+            match = False; m = min(self.cnt, self.n)
+            if (mot > self.motion or self.on) and m > self.min_age:
+                ages = np.arange(self.min_age, m + 1); idx = (self.cnt - ages) % self.n
+                best = float(np.abs(self.Bf[idx] - g).mean((1, 2)).min())
+                match = best < (self.abs if self.on else min(self.abs, self.rel * mot))
+            if match:
+                self.run += 1; self.miss = 0
+                if not self.on and self.run >= self.k: self.on = True; self.segments += 1
+            else:
+                self.run = 0
+                if self.on:
+                    self.miss += 1
+                    if self.miss >= 2: self.on = False
+            self.prev = g; self.Bf[self.cnt % self.n] = g; self.cnt += 1
+            return self.on
+    import cv2
+    base = [cv2.GaussianBlur(rng.integers(0, 255, (360, 640, 3), dtype=np.uint8), (0, 0), 3) for _ in range(40)]
+    frames = [cv2.resize(np.roll(base[i % 40], i * 7, axis=1), (2560, 1440)) for i in range(120)]
+    seq = frames[:80] + frames[60:75] + frames[80:]
+    o = Old(10); o.Bf = np.zeros((o.n, 90, 160), np.float32); nw = core.ReplayGuard(10)
+    r_old = [o.check(f) for f in seq]; r_new = [nw.check(f) for f in seq]
+    return same and r_old == r_new and any(r_new), dict(pieces=len(T1), alive=len(a1), replay_frames=sum(r_new))
+
+
 if __name__ == "__main__":
     ok = True
     n0, n1 = d1(); r = (n0, n1) == (1, 2); ok &= r
@@ -150,6 +232,15 @@ if __name__ == "__main__":
     print(f"D4 폭 0 박스 안전: {r}")
     rolled, nt = d5(); ok &= rolled and nt
     print(f"D5 자정 넘김 상태 갱신으로 '오늘' 초기화: {rolled} · 어제 통과 차는 오늘 누적 제외: {nt}")
+    r, info = d7(); ok &= r
+    print(f"D7 처리 fps 고정 (프레임 번호 기준 선택, 버린 프레임과 구분, 클립 버퍼는 전부): {r}  {info}")
+    res = d8()
+    if res is None: print("D8 ffmpeg 없음 — 건너뜀")
+    else:
+        r, args = res; ok &= r
+        print(f"D8 FFmpeg 디코더 프레임 복제·버림 끔: {r}  {args}")
+    r, info = d9(); ok &= r
+    print(f"D9 통과 판정 입력 numpy 경로 = pandas 경로, 재전송 감지 uint8 = float32: {r}  {info}")
     if "--gpu" in sys.argv:
         res = d6()
         if res is None: print("D6 GPU 없음 — 건너뜀")

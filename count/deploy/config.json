@@ -21,6 +21,8 @@
     "marks": "models/marks_r3.pt"
   },
   "use_tensorrt": true,
+  "decoder": "opencv",
+  "process_fps": 15,
   "kalman_gap": true,
   "params": {
     "imgsz": 640,

@@ -27,6 +27,8 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from count_events import frame_pts, track_table, build_chains  # noqa: E402
 import kalman_gap  # noqa: E402
+sys.path.insert(0, str(ROOT / "count/deploy/app"))
+from ffdec import open_capture, FrameSelector  # noqa: E402  (배포 패키지와 같은 디코더·프레임 선택)
 
 VEHICLE = [2, 5, 7]
 CLS = {0: "plate", 1: "beacon", 2: "number"}
@@ -35,9 +37,11 @@ AR_JUMP = 1.8                            # 트랙 조각 분리: 연속 검출 �
 
 # ---------------------------------------------------------------- 스트림 리더
 class Reader(threading.Thread):
-    def __init__(self, path, pts, no_drop, max_frames, start_frame=0):
+    def __init__(self, path, pts, no_drop, max_frames, start_frame=0, decoder="opencv", sel=None):
         super().__init__(daemon=True)
-        self.cap = cv2.VideoCapture(str(path)); self.pts = pts; self.no_drop = no_drop; self.max_frames = max_frames; self.start_frame = start_frame
+        self.cap, self.decoder = open_capture(str(path), decoder)
+        if self.cap is None: raise SystemExit(f"디코더 {decoder} 로 열 수 없음: {path}")
+        self.sel = sel; self.skipped = 0; self.child_cpu = 0.0; self.pts = pts; self.no_drop = no_drop; self.max_frames = max_frames; self.start_frame = start_frame
         self.q = queue.Queue(maxsize=64) if no_drop else None
         self.lock = threading.Lock(); self.latest = None; self.ev = threading.Event()
         self.received = 0; self.dropped = 0; self.done = False; self.t0 = None; self.late = []; self.error = None
@@ -58,8 +62,12 @@ class Reader(threading.Thread):
         while True:
             fi += 1
             if self.max_frames and fi >= self.max_frames: break
+            if self.sel is not None and not self.sel.take(fi):  # 처리 fps 고정: 고르지 않은 프레임은 디코딩만 하고 넘김
+                if not self.cap.grab(): break
+                self.received += 1; self.skipped += 1; continue
             ok, img = self.cap.read()
             if not ok: break
+            if fi % 200 == 0: self._sample_child_cpu()
             arr = self.t0 + (self.pts[min(fi, len(self.pts) - 1)] - p0)  # 이 프레임이 카메라에서 도착하는 벽시계 시각
             if self.no_drop:
                 self.q.put((fi, img, time.perf_counter()))
@@ -74,6 +82,16 @@ class Reader(threading.Thread):
             self.received += 1
         self.done = True; self.ev.set()
         if self.no_drop: self.q.put(None)
+        self._sample_child_cpu()
+        self.cap.release()
+
+    def _sample_child_cpu(self):
+        """ffmpeg 프로세스 CPU 시간. 영상 끝에서 ffmpeg 가 먼저 끝나면 못 읽으므로 주기적으로 읽어 둔다."""
+        pr = getattr(self.cap, "proc", None)
+        if pr is None: return
+        try:
+            import psutil; c = psutil.Process(pr.pid).cpu_times(); self.child_cpu = max(self.child_cpu, c.user + c.system)
+        except Exception: pass
 
     def get(self):
         if self.no_drop: return self.q.get()
@@ -374,6 +392,8 @@ def main():
     ap.add_argument("--no-kalman-gap", action="store_true", help="칼만 예측의 건너뛴 프레임 보정 끄기 (비교용)")
     ap.add_argument("--sim-drop", type=float, default=0.0, help="QA: 이 확률로 프레임을 버린 것처럼 건너뜀 (--no-drop 과 함께, 재현 가능)")
     ap.add_argument("--sim-drop-seed", type=int, default=0)
+    ap.add_argument("--decoder", choices=["opencv", "ffmpeg", "ffmpeg-cpu"], default="opencv", help="ffmpeg: NVDEC 하드웨어 디코딩 (배포 ffdec.py)")
+    ap.add_argument("--process-fps", type=float, default=0, help="처리 fps 고정 (0=전부). 고르지 않은 프레임은 추적기에 안 보여 줌")
     ap.add_argument("--post-check", action="store_true", help="기록 전용: 체인 확정 때 선 통과 후 크롭으로 다시 판정해 events.csv 에 남김. "
                     "판정은 안 바꾸지만 같은 GPU·큐를 써서 판정 지연이 늘고, 실시간 모드에선 버리는 프레임이 달라질 수 있음 → --no-drop 과만 쓸 것")
     a = ap.parse_args()
@@ -530,10 +550,13 @@ def main():
             del raw[tid]
         eval_lat.append(time.perf_counter() - te)
 
-    rg = None if a.replay == "off" else ReplayGuard(fps, a.replay_buf, a.replay_min_age, a.replay_motion, a.replay_rel, a.replay_abs, a.replay_k)
+    rg_fps = min(fps, a.process_fps) if a.process_fps else fps  # 재전송 감지는 처리 프레임마다 불림 (배포 core 와 같게)
+    rg = None if a.replay == "off" else ReplayGuard(rg_fps, a.replay_buf, a.replay_min_age, a.replay_motion, a.replay_rel, a.replay_abs, a.replay_k)
     replay_skipped = 0
     rd = Renderer(a, W, H, fps, LA, LB, pts) if a.render else None
-    reader = Reader(vid, pts, a.no_drop, max_frames, start_f); reader.start()
+    import psutil
+    me = psutil.Process(); cpu0 = me.cpu_times()
+    reader = Reader(vid, pts, a.no_drop, max_frames, start_f, a.decoder, FrameSelector(fps, a.process_fps) if a.process_fps else None); reader.start()
     while reader.t0 is None: time.sleep(0.01)
     proc = 0; last_eval = -1; tlog = time.perf_counter(); last_proc = None; sim_dropped = 0; gaps = []
     drop_rng = np.random.default_rng(a.sim_drop_seed)
@@ -587,6 +610,8 @@ def main():
         with ev_lock: evs = [dict(op="load" if e["dir"] == "R2L" else "unload", decision=e["decision"]) for e in events]
         rd.close(evs)
     t_end = time.perf_counter(); wall = t_end - reader.t0
+    cpu1 = me.cpu_times(); cpu_self = cpu1.user + cpu1.system - cpu0.user - cpu0.system
+    reader.join(10); cpu_kids = reader.child_cpu
 
     # ---------------- 출력
     rows = []
@@ -604,6 +629,9 @@ def main():
     cnt = {f"{op}_{d}": int(((ev.op == op) & (ev.decision == d)).sum()) if len(ev) else 0 for op in ("load", "unload") for d in ("cargo", "exclude")}
     st = dict(video=vid.name, mode=("no-drop" if a.no_drop else "realtime"), fps_source=round(fps, 3), duration_s=round(dur, 1), wall_s=round(wall, 1),
               realtime_factor=round(dur / wall, 3), counts=cnt, events=len(ev), merged_dup=len(merged),
+              decoder=reader.decoder, process_fps=a.process_fps or None, frames_skipped_by_fps=reader.skipped,
+              cpu=dict(self_s=round(cpu_self, 1), decoder_proc_s=round(cpu_kids, 1), total_ms_per_video_frame=round(1000 * (cpu_self + cpu_kids) / max(1, reader.received), 2),
+                       cores_busy=round((cpu_self + cpu_kids) / wall, 2), n_logical=psutil.cpu_count()),
               frames_received=reader.received, frames_processed=proc, frames_dropped=reader.dropped, processed_fps=round(proc / wall, 2),
               decode_late_frames=len(reader.late), decode_late_p95_s=q(reader.late, 95),
               det_latency_s=dict(p50=q(det_lat, 50), p95=q(det_lat, 95), max=q(det_lat, 100)),

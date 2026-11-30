@@ -31,8 +31,9 @@ sys.path.insert(0, str(HERE))
 from core import Counter  # noqa: E402
 from line_setup import setup_line, _font  # noqa: E402
 from storage import EventDB, FrameBuffer, MediaWriter  # noqa: E402
+from ffdec import open_capture, FrameSelector  # noqa: E402
 
-APP_VERSION = "1.2-rc2"
+APP_VERSION = "1.2-rc3"
 
 OP_KO = {"load": "선적", "unload": "하역"}
 DEC_KO = {"cargo": "화물", "exclude": "제외"}
@@ -61,8 +62,9 @@ class Stream(threading.Thread):
     도착 시각으로 계산하지 않는다: TCP RTSP 는 멈췄다가 몰아서 들어오는 일이 흔해, 도착 시각 기준이면
     실제 1프레임 차이를 여러 프레임 건너뛴 것으로 착각해 칼만 예측이 과하게 앞서 나간다.
     재접속으로 끊긴 동안만 경과 시간 × fps 만큼 번호를 건너뛴다."""
-    def __init__(self, src, fps_cfg, file_realtime=True):
+    def __init__(self, src, fps_cfg, file_realtime=True, decoder="auto", process_fps=None):
         super().__init__(daemon=True)
+        self.decoder = decoder; self.decoder_used = None; self.process_fps = process_fps; self.sel = None; self.skipped = 0
         self.src = int(src) if str(src).isdigit() else src
         self.is_file = isinstance(self.src, str) and Path(self.src).exists()
         self.fps_cfg = fps_cfg; self.file_realtime = file_realtime
@@ -75,10 +77,14 @@ class Stream(threading.Thread):
         self.buf = None              # storage.FrameBuffer (스크린샷·클립용 최근 프레임)
 
     def _open(self):
-        cap = cv2.VideoCapture(self.src, cv2.CAP_FFMPEG) if isinstance(self.src, str) else cv2.VideoCapture(self.src)
-        if not cap.isOpened(): return None
+        cap, name = open_capture(self.src, self.decoder, log)
+        if cap is None: return None
+        if name != self.decoder_used: log(f"영상 디코더: {name}"); self.decoder_used = name
         f = cap.get(cv2.CAP_PROP_FPS)
         self.fps = float(self.fps_cfg) if self.fps_cfg else (f if 1 <= f <= 120 else 15.0)
+        if self.sel is None and self.process_fps:  # 처리 fps 고정 (카메라 fps 기준 프레임 번호로 고름)
+            self.sel = FrameSelector(self.fps, self.process_fps)
+            if self.sel.step > 1: log(f"처리 fps 고정: 카메라 {self.fps:.1f} fps 중 {self.process_fps} fps 만 처리")
         return cap
 
     def run(self):
@@ -114,11 +120,14 @@ class Stream(threading.Thread):
                 self.arr[fi] = time.time()
                 if len(self.arr) > 4000:
                     for k in list(self.arr)[:2000]: del self.arr[k]
-                if self.buf is not None: self.buf.put(fi, img)
+                if self.buf is not None: self.buf.put(fi, img)  # 클립·스크린샷은 처리 안 하는 프레임도 모두 보관
+                self.received += 1
+                if self.sel is not None and not self.sel.take(fi):
+                    self.skipped += 1; continue
                 with self.lock:
                     if self.latest is not None: self.dropped += 1
                     self.latest = (fi, img)
-                self.received += 1; self.connected.set(); self.ev.set()
+                self.connected.set(); self.ev.set()
             cap.release()
             if self.is_file: break
             log("카메라 스트림 끊김")
@@ -203,7 +212,7 @@ def main():
     src = a.source or cfg["source"]; show = cfg.get("show_window", True) and not a.no_show
     log(f"시작: 입력 {src if not str(src).startswith('rtsp') else src.split('@')[-1]}")
 
-    stream = Stream(src, cfg.get("fps"), cfg.get("file_realtime", True)); stream.start()
+    stream = Stream(src, cfg.get("fps"), cfg.get("file_realtime", True), cfg.get("decoder", "opencv"), cfg.get("process_fps")); stream.start()
     if not stream.connected.wait(60): log("60초 안에 영상이 들어오지 않아 종료"); return 1
     first = stream.get(5)
     while first is None and not stream.done: first = stream.get(5)
@@ -260,10 +269,10 @@ def main():
             vis = cnt.process(fi, img); n_fps += 1
             now = time.time()
             if now - t_fps >= 2: cur_fps = n_fps / (now - t_fps); n_fps = 0; t_fps = now
-            rc, dr = stream.received - drop0[0], stream.dropped - drop0[1]
+            rc, dr = (stream.received - stream.skipped) - drop0[0], stream.dropped - drop0[1]
             drop = 100 * dr / max(1, rc)
             if now - t_stat >= 5:
-                t_stat = now; drop0 = (stream.received, stream.dropped)
+                t_stat = now; drop0 = (stream.received - stream.skipped, stream.dropped)
                 media.status(dict(running=True, fps_camera=round(fps, 2), fps_processed=round(cur_fps, 2), drop_pct=round(drop, 1),
                                 reconnects=stream.reconnects, device="GPU" if cnt.device == 0 else "CPU"))
             if view and view.show(img, vis, media.today, cur_fps, drop): break
@@ -277,7 +286,9 @@ def main():
         media.status(dict(running=False)); db.end_run(run_id)
         if view: cv2.destroyAllWindows()
         el = max(1e-6, time.time() - t_run)
-        log(f"처리 {cnt.proc / el:.1f} fps (카메라 {fps:.1f}) · 받은 프레임 {stream.received} · 버린 프레임 {stream.dropped} ({100 * stream.dropped / max(1, stream.received):.1f}%)")
+        nsel = stream.received - stream.skipped
+        log(f"처리 {cnt.proc / el:.1f} fps (카메라 {fps:.1f}, 디코더 {stream.decoder_used}) · 받은 프레임 {stream.received} · 처리 대상 {nsel}"
+            f" · 못 따라가 버린 프레임 {stream.dropped} ({100 * stream.dropped / max(1, nsel):.1f}%)")
         log(f"종료. 이번 실행: 선적 화물 {media.session['load_cargo']} / 하역 화물 {media.session['unload_cargo']} / 제외 {media.session['exclude']}")
     return 0
 
