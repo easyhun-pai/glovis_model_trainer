@@ -9,6 +9,7 @@
 
 픽셀 단위 파라미터는 학습 현장(2560x1440) 기준이라 해상도가 다르면 가로 폭 비율로 자동 환산한다.
 """
+import collections
 import queue
 import threading
 import time
@@ -56,20 +57,28 @@ def build_chains(T, max_gap_f, base_r, occl=None, still=2.0, occl_min_dx=150):
             if d <= base_r + 0.5 * sp * gap and (best is None or d < best[0]): best = (d, a)
         if best: succ[best[1]] = b; pred[b] = best[1]
     if occl is not None:  # 기준선 바로 앞에서 가려져 끊긴 조각: 선 양쪽에서 같은 x 방향이면 잇는다
-        side, gap_f, r = occl
+        side, gap_f, r = occl[:3]
+        r_f = occl[3] if len(occl) > 3 else 0.0  # 끊긴 프레임당 늘려 주는 거리 (처리 멈칫 동안 차가 간 만큼)
+        ov_f, ov_r = (occl[4], occl[5]) if len(occl) > 5 else (0, 0)  # 같은 차에 id 두 개가 잠깐 겹친 경우 (겹침 프레임, 거리)
         for b in order:
             if b in pred: continue
             B = T[b]; best = None
             for a, A in T.items():
                 if a == b or a in succ: continue
                 gap = B["f0"] - A["f1"]
-                if not (0 < gap <= gap_f): continue
+                if not (-ov_f < gap <= gap_f): continue
+                if gap <= 0 and (B["f1"] <= A["f1"] or A["f0"] >= B["f0"]): continue
                 if side(A["p"][-1]) == side(B["p"][0]): continue
                 dxa = A["p"][-1][0] - A["p"][0][0]; dxb = B["p"][-1][0] - B["p"][0][0]
                 if min(abs(dxa), abs(dxb)) < occl_min_dx: continue
                 if dxa * dxb <= 0 or (B["p"][0][0] - A["p"][-1][0]) * dxa <= 0: continue
+                if gap <= 0:  # 겹침: B 가 나타난 프레임의 A 위치와 가까워야 함
+                    pa = np.array([np.interp(B["f0"], A["f"], A["p"][:, j]) for j in (0, 1)])
+                    d = np.linalg.norm(B["p"][0] - pa)
+                    if d <= ov_r and (best is None or d < best[0]): best = (d, a)
+                    continue
                 d = np.linalg.norm(B["p"][0] - A["p"][-1])
-                if d <= r and (best is None or d < best[0]): best = (d, a)
+                if d <= r + r_f * gap and (best is None or d < best[0]): best = (d, a)
             if best: succ[best[1]] = b; pred[b] = best[1]
     chains = []
     for t in order:
@@ -88,13 +97,16 @@ class RawTrack:
         # rows · piece 의 numpy 사본 (Counter.piece_tables 가 매 프레임 pandas 표를 새로 만들지 않게)
         self.A = np.empty((64, 7)); self.P = np.empty(64, np.int64)
 
-    def add(self, row, thr):
+    def add(self, row, thr, jump=None):
         self.rows.append(row); self.piece.append(self.k); i = len(self.rows) - 1
         if i >= len(self.A):
             self.A = np.concatenate([self.A, np.empty_like(self.A)]); self.P = np.concatenate([self.P, np.empty_like(self.P)])
         self.A[i] = row; self.P[i] = self.k
         xs = lambda j: (self.rows[j][3] + self.rows[j][5]) / 2
         if i == 0: return
+        if jump is not None and self.jumped(i, *jump):
+            self.k += 1; self.piece[i] = self.k; self.P[i] = self.k; self.d = 0; self.ext = i
+            return
         # 박스 모양(가로/세로)이 1.8배 넘게 급변 → 추적 id 가 다른 물체(램프 벽면 등)로 넘어간 것 → 새 조각.
         # 프레임 간격과 무관하게 비교 (lost 됐다가 벽면 박스로 재활성되는 경우 포함).
         # 정상 트랙 연속 검출 약 9.8만 쌍(5개 영상, 간격 1~90프레임)에서 최대 1.59배 (2026-11-25 측정).
@@ -112,6 +124,20 @@ class RawTrack:
             for j in range(self.ext + 1, i + 1): self.piece[j] = self.k
             self.P[self.ext + 1:i + 1] = self.k
             self.d = -self.d; self.ext = i
+
+    def jumped(self, i, lost_f, r, still):
+        """놓쳤다가 다시 잡힌 박스가 진행 예측 위치에서 멀리 떨어져 있으면 순간이동(다른 물체로 id 가 넘어감)으로 본다.
+        조각을 나눠 두면 다시 잇는 건 build_chains 가 같은 기준(진행 방향 · 예측 거리)으로 판단한다.
+        #400 (2026-12-14 17:34:54): 램프 벽까지 덮는 넓은 박스가 배 쪽에서 놓쳤다가 야드 쪽에서 다시 잡혀, 그 점프로 선을 넘어 하역으로 셈."""
+        gap = self.rows[i][0] - self.rows[i - 1][0]
+        if gap <= lost_f: return False
+        bc = lambda j: np.array(((self.rows[j][3] + self.rows[j][5]) / 2, self.rows[j][6]))
+        js = [j for j in range(max(0, i - 6), i) if self.piece[j] == self.piece[i - 1]]
+        v = np.zeros(2)
+        if len(js) >= 2: v = (bc(js[-1]) - bc(js[0])) / max(1, self.rows[js[-1]][0] - self.rows[js[0]][0])
+        sp = float(np.linalg.norm(v))
+        if sp < still: v = np.zeros(2); sp = 0.0
+        return float(np.linalg.norm(bc(i) - (bc(i - 1) + v * gap))) > r + 0.5 * sp * gap
 
     def pid(self, k): return self.tid + 1000000 * k
 
@@ -214,11 +240,34 @@ def motion_static(D):
     return static
 
 
+def moving_marks(D, move=0.05, lo=0.5, hi=3.0):
+    """rc6: 표식은 차와 같은 방향으로 같이 움직일 때만 인정한다. 표식 i 를 다른 크롭(그 사이 차 박스 중심이 move·w 넘게 움직인 크롭)마다
+    비교해, 그 크롭의 같은 종류 표식 중 하나라도 차와 같은 방향으로 차 이동의 lo~hi 배 움직였으면 찬성, 없으면 반대.
+    찬성 ≥ 반대면 남긴다(비교할 크롭이 없으면 rc5 처럼 남김). 화면에 고정된 것(도교 벽 표지판)과
+    반대로 지나가는 다른 차의 경광등이 빠진다. D 형식은 motion_static 과 같다."""
+    by = collections.defaultdict(list)
+    for d in D: by[(d[0], d[1])].append(d)
+    keep = set()
+    for i, a in enumerate(D):
+        yes = no = 0
+        for (c, k), bs in by.items():
+            if c == a[0] or k != a[1]: continue
+            dv = (bs[0][5] + bs[0][6]) / 2 - (a[5] + a[6]) / 2
+            if abs(dv) <= move * max(a[7], bs[0][7]): continue
+            if any((b[3] - a[3]) * dv > 0 and lo * abs(dv) <= abs(b[3] - a[3]) <= hi * abs(dv) for b in bs): yes += 1
+            else: no += 1
+        if yes >= no: keep.add(i)
+    return keep
+
+
 class MarkWorker(threading.Thread):
     """표식 판정 전용 스레드 (차량 탐지 루프를 막지 않음)."""
-    def __init__(self, model, conf, min_frames, device, half):
+    def __init__(self, model, conf, min_frames, device, half, follow=True, same_kind=True, min_frames_kind=None):
         super().__init__(daemon=True)
-        self.m = model; self.conf = conf; self.min_frames = min_frames; self.device = device; self.half = half
+        self.m = model; self.conf = conf; self.min_frames = min_frames; self.device = device; self.half = half; self.follow = follow
+        self.same_kind = same_kind   # rc7: 같은 종류 표식이 min_frames 장 이상일 때만 제외 (False = rc6: 종류 무관 합산)
+        # rc7: 종류별 기준 (없으면 min_frames). 창문 번호는 3장 — 신차 뒷유리 서류·스티커가 2장에서 번호로 잡힘 (평택 12/8 흰색 쏘나타)
+        self.min_kind = {k: int((min_frames_kind or {}).get(k, min_frames)) for k in CLS.values()}
         self.q = queue.Queue(); self.lat = []
         for n in (1, 8): self.m.predict([np.zeros((480, 640, 3), np.uint8)] * n, imgsz=640, device=device, half=half, verbose=False)
 
@@ -237,11 +286,12 @@ class MarkWorker(threading.Thread):
                         gx = c["cx1"] + (x1 + x2) / 2; gy = c["cy1"] + (y1 + y2) / 2
                         D.append((i, k, cf, gx, gy, c["bx1"], c["bx2"], bw, (gx - c["bx1"]) / bw, (gy - c["by1"]) / bh))
                 static = motion_static(D)
+                ok = moving_marks(D) if self.follow else set(range(len(D)))
                 hits = {}
                 for n, d in enumerate(D):
-                    if n not in static: hits.setdefault(d[0], set()).add(CLS[d[1]])
+                    if n not in static and n in ok: hits.setdefault(d[0], set()).add(CLS[d[1]])
                 cnt = {k: sum(k in s for s in hits.values()) for k in CLS.values()}
-                excl = len(hits) >= self.min_frames
+                excl = any(v >= self.min_kind[k] for k, v in cnt.items()) if self.same_kind else len(hits) >= self.min_frames
                 reason = f"{len(hits)}/{len(crops)} 크롭 " + " ".join(f"{k}{v}" for k, v in cnt.items() if v)
                 dt = time.perf_counter() - t; self.lat.append(dt)
                 cb(ev, "exclude" if excl else "cargo", reason.strip(), cnt, dt)
@@ -296,9 +346,28 @@ class Counter:
         self.min_h, self.split_x, self.edge_x = px("min_h"), px("split_x"), px("edge_x")
         self.link_r, self.min_travel, self.occl_r = px("link_r"), px("min_travel"), px("occl_r")
         self.still, self.occl_min_dx = 2.0 * s, 150 * s
+        # 순간이동 분리: jump_lost_s 초 넘게 놓쳤다 다시 잡힌 박스가 예측 위치에서 link_r(+속도 여유) 밖이면 새 조각 (#400 대책)
+        self.jump = (p["jump_lost_s"] * fps, self.link_r, self.still) if p.get("jump_split", 0) else None
+        self.occl_rf = p.get("occl_v", 0.0) * s / fps  # occl_v: 선 양쪽 조각 잇기 거리 한도를 끊긴 시간(초)당 이만큼(px) 늘림
         self.max_gap, self.occl_gap, self.min_gap, self.dup_gap = p["max_gap_s"], p["occl_gap_s"], p["min_gap_s"], p["dup_gap_s"]
         self.finalize, self.min_crops, self.grace = p["finalize_s"], p["min_crops"], p["cross_grace_s"]
         self.u_range, self.k, self.keep_crops = p["u_range"], p["crops_per_vehicle"], p["keep_crops"]
+        # 도교 구간 제한: 통과 전후 seg_window_s 안에서 박스 밑변의 seg_frac 이상이 기준선 구간(u 0~1) 위에 있는
+        # 처리 프레임이 seg_frames 장 연속이어야 통과로 센다 (도교 뒤편을 지나는 작업차 오탐 제거, 2026-12-01)
+        self.seg_frac, self.seg_frames, self.seg_window = p.get("seg_frac", 0.0), int(p.get("seg_frames", 0)), p.get("seg_window_s", 1.0)
+        self.seg_gap = p.get("seg_gap_s", 0.25)
+        self.ov_f, self.ov_r = p.get("occl_overlap_s", 0.0) * fps, p.get("occl_overlap_r", 200) * s
+        # 멈칫 사이 통과 예측: 선 쪽으로 오던 체인이 처리 멈칫(seg_gap_s 초과) 직전에 끝나면 등속으로 다음 처리 프레임까지 연장해 본다
+        self.gap_extrap = bool(p.get("gap_extrap", 0)); self.pframes = collections.deque(maxlen=1000)
+        self.piece_cross = bool(p.get("piece_cross", 0))
+        # 긴 차 뒷부분: 대형 트럭(트랙터·섀시)은 앞부분이 화면을 꽉 채우며 추적이 끊기고, 남은 뒷부분이 새 차로 잡혀 한 번 더 센다
+        # (12/12 #374·#375, 3.5초 간격). 같은 방향 tail_merge_s 안에, 직전 차 체인이 끝난 뒤 tail_birth_s 안에 직전 차의 마지막 박스
+        # 안(tail_in 이상)에서 처음 잡혔고 밑변도 그 박스 아래쪽(tail_bottom × 높이 이내)인 체인은 같은 차로 본다.
+        # 뒤따르는 다른 차는 램프 끝(화면 위쪽)에서 작게 들어오므로 밑변 조건에서 걸러진다. 0 = 끔.
+        self.tail_s, self.tail_birth = p.get("tail_merge_s", 0.0), p.get("tail_birth_s", 2.5); self.log = cfg.get("_log", print)
+        self.tail_in, self.tail_bot = p.get("tail_in", 0.7), p.get("tail_bottom", 0.35)
+        self.extrap_k = p.get("extrap_k", 1.0)  # 멈칫 연장 길이 여유 배수 (끊기기 직전 속도는 실제보다 느리게 잡히는 경우가 많음)
+        self.extrap_f, self.extrap_v = p.get("extrap_s", 0.0) * fps, p.get("extrap_v", 0.0) * s / fps  # extrap_v: 연장할 최소 속도 px/초
         self.pad_x, self.pad_top = p["pad_x"], p["pad_top"]
         self.det_conf, self.imgsz = p["det_conf"], p["imgsz"]
         self.LA, self.LB = np.array(line[0], float), np.array(line[1], float); self.AB = self.LB - self.LA
@@ -313,7 +382,8 @@ class Counter:
         mm, self.mark_trt = load_model(cfg["models"]["marks"], trt, 640, batch=8, dynamic=True, log=log, warm=[[crop0], [crop0] * 8])
         if self.mark_trt and self.k > 8:  # 표식 엔진은 한 번에 최대 8장
             log(f"crops_per_vehicle {self.k} → 8 (TensorRT 표식 엔진 최대 배치)"); self.k = 8
-        self.mw = MarkWorker(mm, p["mark_conf"], p["mark_min_crops"], self.device, self.half); self.mw.start()
+        self.mw = MarkWorker(mm, p["mark_conf"], p["mark_min_crops"], self.device, self.half, bool(p.get("mark_follow", 1)),
+                             bool(p.get("mark_same_kind", 1)), p.get("mark_min_crops_kind")); self.mw.start()
         pf = cfg.get("process_fps")
         self.rg = ReplayGuard(min(fps, pf) if pf else fps) if cfg.get("replay_guard", True) else None  # check() 는 처리 프레임마다
 
@@ -334,6 +404,7 @@ class Counter:
         r = self.det.track(img, persist=True, imgsz=self.imgsz, conf=self.det_conf, classes=VEHICLE, tracker="bytetrack.yaml",
                            device=self.device, half=self.half, verbose=False)[0]
         self.det_lat.append(time.perf_counter() - t); self.det_lat = self.det_lat[-2000:]; self.proc += 1; self.last_fi = fi
+        if hasattr(self, "pframes"): self.pframes.append(fi)
         vis = []
         if r.boxes.id is not None:
             for (x1, y1, x2, y2), tid, cl, cf in zip(r.boxes.xyxy.tolist(), r.boxes.id.int().tolist(), r.boxes.cls.int().tolist(), r.boxes.conf.tolist()):
@@ -341,7 +412,7 @@ class Counter:
                 if rt is None: rt = self.raw[tid] = RawTrack(tid)
                 if rt.pid(rt.k) in self.consumed and rt.rows:
                     continue
-                rt.add((fi, cl, cf, x1, y1, x2, y2), self.split_x)
+                rt.add((fi, cl, cf, x1, y1, x2, y2), self.split_x, getattr(self, "jump", None))
                 e = self.emitted.get(rt.pid(rt.k))
                 b = e.get("boxes") if e is not None else None
                 if b is not None: b[fi] = (x1, y1, x2, y2)  # 통과 후 궤적 (클립 표시용)
@@ -417,22 +488,153 @@ class Counter:
     def crossing(self, c, T, allow_edge):
         f = np.concatenate([T[t]["f"] for t in c]); p = np.concatenate([T[t]["p"] for t in c])
         o = np.argsort(f, kind="stable"); f, p = f[o], p[o]
-        if np.ptp(p[:, 0]) < self.min_travel: return None
+        x1s = np.concatenate([T[t]["x1"] for t in c])[o]
+        if np.ptp(p[:, 0]) < self.min_travel:
+            # 짧은 조각이라도 처리 멈칫 직전에 끊긴 것이면 연장한 이동거리까지 쳐서 본다
+            if allow_edge and getattr(self, "gap_extrap", False):
+                cr = self.cross_val(p)
+                if np.all(cr >= 0) or np.all(cr < 0):
+                    return self.extrap_cross(f, p, x1s, cr, travel=np.ptp(p[:, 0])) or self.extrap_back(f, p, x1s, cr, travel=np.ptp(p[:, 0]))
+            return None
         cr = self.cross_val(p); s = np.where(cr >= 0, 1, -1); last = None; cross = []
         for i in np.nonzero(s[:-1] * s[1:] < 0)[0]:
             r = cr[i] / (cr[i] - cr[i + 1]); pm = p[i] + r * (p[i + 1] - p[i]); fr = int(round(f[i] + r * (f[i + 1] - f[i])))
             u = np.dot(pm - self.LA, self.AB) / np.dot(self.AB, self.AB)
             if not (self.u_range[0] <= u <= self.u_range[1]): continue
             if last is not None and (fr - last) / self.fps < self.min_gap: continue
+            if not self.on_segment(f, p, x1s, fr, i, r): continue
             last = fr; cross.append((fr, "load" if s[i] > 0 else "unload"))
         net = "load" if s[0] > 0 else "unload"
         hit = [x[0] for x in cross if x[1] == net] if s[0] != s[-1] else []
         if hit: return hit[-1], net
+        if getattr(self, "piece_cross", False) and s[0] == s[-1]:
+            # 체인 양끝이 같은 쪽 = 다른 물체 조각이 잘못 이어진 체인일 수 있다. 조각 하나 안에서 선을 넘은 움직임이 있으면 그걸 센다.
+            x = self.piece_crossing(c, T)
+            if x: return x
+        if allow_edge and getattr(self, "gap_extrap", False) and s[0] == s[-1]:
+            x = self.extrap_cross(f, p, x1s, cr) or self.extrap_back(f, p, x1s, cr)
+            if x: return x
         # 기준선 끝이 화면 밖으로 연장된 경우: 선을 넘기 전에 화면 가장자리로 잘려 나가는 근접 차량
         if allow_edge and min(self.LA[0], self.LB[0]) < 0:
             x1 = np.concatenate([T[t]["x1"] for t in c])[o]
             if x1[-1] <= self.edge_x and s[-1] > 0 and p[-1, 0] < p[0, 0]: return int(f[-1]), "load"
             if x1[0] <= self.edge_x and s[0] > 0 and p[-1, 0] > p[0, 0]: return int(f[0]), "unload"
+        return None
+
+    def piece_crossing(self, c, T):
+        """체인 안 조각 각각에서, 조각 자체가 선 한쪽에서 다른 쪽으로 넘어간 통과 (가장 늦은 것)."""
+        best = None
+        for t in c:
+            P = T[t]; f, p, x1 = P["f"], P["p"], P["x1"]
+            if len(f) < 3 or np.ptp(p[:, 0]) < self.min_travel: continue
+            cr = self.cross_val(p); s = np.where(cr >= 0, 1, -1)
+            if s[0] == s[-1]: continue
+            op = "load" if s[0] > 0 else "unload"
+            for i in np.nonzero(s[:-1] * s[1:] < 0)[0]:
+                if s[i] != s[0]: continue
+                r = cr[i] / (cr[i] - cr[i + 1]); pm = p[i] + r * (p[i + 1] - p[i]); fr = int(round(f[i] + r * (f[i + 1] - f[i])))
+                u = np.dot(pm - self.LA, self.AB) / np.dot(self.AB, self.AB)
+                if not (self.u_range[0] <= u <= self.u_range[1]) or not self.on_segment(f, p, x1, fr, i, r): continue
+                if best is None or fr > best[0]: best = (fr, op)
+        return best
+
+    def extrap_cross(self, f, p, x1, cr, travel=None):
+        """체인 끝(선 앞쪽)에서 처리 멈칫이 있었으면 끝 속도로 다음 처리 프레임까지 연장해, 그 사이 선을 넘었는지 본다."""
+        fe = f[-1]
+        if len(f) < 3: return None
+        hz = getattr(self, "extrap_f", 0)  # 멈칫 없이도 이만큼은 연장 (붙어 온 차가 앞차에 가려 선 바로 앞에서 끊긴 경우)
+        g = self.stall_after(fe)
+        if g is not None: hz = max(hz, g - fe)
+        if hz <= 0: return None
+        k = min(5, len(f) - 1); v = (p[-1] - p[-1 - k]) / max(1, f[-1] - f[-1 - k])
+        if np.linalg.norm(v) < max(self.still, getattr(self, "extrap_v", 0)): return None
+        q = p[-1] + v * hz * getattr(self, "extrap_k", 1.0); cq = float(self.cross_val(q))
+        if travel is not None and travel + abs(q[0] - p[-1, 0]) < self.min_travel: return None
+        if np.sign(cq) == np.sign(cr[-1]): return None
+        r = cr[-1] / (cr[-1] - cq); pm = p[-1] + r * (q - p[-1])
+        u = np.dot(pm - self.LA, self.AB) / np.dot(self.AB, self.AB)
+        if not (self.u_range[0] <= u <= self.u_range[1]): return None
+        if getattr(self, "seg_frac", 0) and float(self.seg_in(pm[0], pm[1], x1[-1] + (pm[0] - p[-1, 0]))) < self.seg_frac: return None
+        return int(round(fe + min(1.0, r * getattr(self, "extrap_k", 1.0)) * hz)), "load" if cr[-1] > 0 else "unload"
+
+    def stall_after(self, fe, near_s=0.3):
+        """fe 뒤 near_s 초 안에 시작한 처리 멈칫(seg_gap_s 초과)이 있으면 그 멈칫이 끝난 처리 프레임."""
+        q = [x for x in self.pframes if x >= fe]
+        for a, b in zip(q, q[1:]):
+            if a - fe > near_s * self.fps: break
+            if b - a > self.seg_gap * self.fps: return b
+        return None
+
+    def stall_before(self, f0, near_s=0.3):
+        """f0 앞 near_s 초 안에 끝난 처리 멈칫이 있으면 그 멈칫 직전 처리 프레임."""
+        q = [x for x in self.pframes if x <= f0][::-1]
+        for b, a in zip(q, q[1:]):
+            if f0 - b > near_s * self.fps: break
+            if b - a > self.seg_gap * self.fps: return a
+        return None
+
+    def stalled(self, a, b, g):
+        """처리 프레임 a~b 사이에 g 프레임 넘게 빈 곳(처리 멈칫)이 있었나."""
+        q = [x for x in getattr(self, "pframes", ()) if a <= x <= b]
+        return len(q) > 1 and max(np.diff(q)) > g
+
+    def extrap_back(self, f, p, x1, cr, travel=None):
+        """체인 시작(선 뒤쪽)이 처리 멈칫 직후면 시작 속도로 멈칫 전 처리 프레임까지 거꾸로 연장해, 그 사이 선을 넘었는지 본다.
+        같은 멈칫 안에 같은 방향 이벤트가 이미 있으면 같은 차로 보고 세지 않는다."""
+        f0 = f[0]; prv = self.stall_before(f0)
+        if prv is None or len(f) < 3: return None
+        k = min(5, len(f) - 1); v = (p[k] - p[0]) / max(1, f[k] - f[0])
+        if np.linalg.norm(v) < self.still: return None
+        q = p[0] - v * (f0 - prv) * getattr(self, "extrap_k", 1.0); cq = float(self.cross_val(q))
+        if travel is not None and travel + abs(q[0] - p[0, 0]) < self.min_travel: return None
+        if np.sign(cq) == np.sign(cr[0]): return None
+        r = cr[0] / (cr[0] - cq); pm = p[0] + r * (q - p[0])
+        u = np.dot(pm - self.LA, self.AB) / np.dot(self.AB, self.AB)
+        if not (self.u_range[0] <= u <= self.u_range[1]): return None
+        if getattr(self, "seg_frac", 0) and float(self.seg_in(pm[0], pm[1], x1[0] + (pm[0] - p[0, 0]))) < self.seg_frac: return None
+        fr = int(round(f0 - min(1.0, r * getattr(self, "extrap_k", 1.0)) * (f0 - prv))); op = "load" if cq > 0 else "unload"
+        with self.lock:
+            if any(e["op"] == op and prv < e["frame"] <= f0 for e in self.events): return None  # 멈칫 동안 넘은 것으로 이미 센 차
+        return fr, op
+
+    def seg_in(self, bx, by, xl):
+        """박스 밑변(왼쪽 xl ~ 오른쪽 2bx-xl, 높이 by)이 기준선 구간(u 0~1) 위에 놓인 비율."""
+        xr = 2 * bx - xl; n2 = float(np.dot(self.AB, self.AB))
+        u1 = ((xl - self.LA[0]) * self.AB[0] + (by - self.LA[1]) * self.AB[1]) / n2
+        u2 = ((xr - self.LA[0]) * self.AB[0] + (by - self.LA[1]) * self.AB[1]) / n2
+        lo, hi = np.minimum(u1, u2), np.maximum(u1, u2)
+        wide = hi - lo > 1e-3  # 선이 밑변과 거의 수직이면 투영 폭이 0 → 안에 있는지만 본다
+        return np.where(wide, np.clip(np.minimum(hi, 1) - np.maximum(lo, 0), 0, None) / np.maximum(hi - lo, 1e-6),
+                        ((lo >= 0) & (hi <= 1)).astype(float))
+
+    def on_segment(self, f, p, x1, fr, i=None, r=None):
+        """도교 구간 제한 (seg_frac 0 이면 끔). f·p·x1: 체인 프레임 순서의 프레임 번호, 밑변 중심(bx, by), 박스 왼쪽 x.
+        i, r: 선을 넘은 두 프레임(i, i+1)과 그 사이 통과 위치 비율."""
+        if not getattr(self, "seg_frac", 0) or not getattr(self, "seg_frames", 0): return True
+        # 통과 직전·직후 프레임 사이가 seg_gap_s 넘게 비면(처리 멈칫 중 통과) 통과 순간 박스를 두 프레임에서 보간해 본다.
+        # 선이 대각선이라 차 박스는 통과 순간 근처에서만 구간 위에 있다 — 멈칫으로 그 프레임들이 빠지면 연속 규칙은 못 쓴다 (2026-12-02).
+        g = getattr(self, "seg_gap", 0.25) * self.fps
+        if i is not None and ((f[i + 1] - f[i]) > g or self.stalled(fr - self.seg_window * self.fps, fr + self.seg_window * self.fps, g)):
+            q = lambda a: a[i] + r * (a[i + 1] - a[i])
+            return float(self.seg_in(q(p[:, 0]), q(p[:, 1]), q(x1))) >= self.seg_frac
+        w = np.abs(f - fr) <= self.seg_window * self.fps
+        if not w.any(): return False
+        fr_in = self.seg_in(p[w, 0], p[w, 1], x1[w])
+        run = best = 0
+        for ok in fr_in >= self.seg_frac:
+            run = run + 1 if ok else 0; best = max(best, run)
+        return best >= self.seg_frames
+
+    def tail_of(self, op, fr, boxes):
+        """boxes(이 체인의 프레임별 박스)가 직전 같은 방향 차의 뒷부분이면 그 이벤트."""
+        if not getattr(self, "tail_s", 0) or not boxes: return None
+        f0 = min(boxes); b = boxes[f0]; area = max(1.0, (b[2] - b[0]) * (b[3] - b[1]))
+        for e in reversed(self.events):
+            if e["op"] != op or not e.get("span") or not (0 <= (fr - e["frame"]) / self.fps <= self.tail_s): continue
+            g0, g1, a = e["span"]
+            if not (g0 < f0 and (f0 - g1) / self.fps <= self.tail_birth): continue
+            iw, ih = min(a[2], b[2]) - max(a[0], b[0]), min(a[3], b[3]) - max(a[1], b[1])
+            if iw > 0 and ih > 0 and iw * ih / area >= self.tail_in and b[3] >= a[3] - self.tail_bot * (a[3] - a[1]): return e
         return None
 
     def emit(self, c, fr, op, now_f, final):
@@ -442,10 +644,18 @@ class Counter:
                 if e["op"] == op and abs(fr - e["frame"]) / self.fps < self.dup_gap:
                     for t in c: self.emitted[t] = e
                     return
+            boxes = self.chain_boxes(c)
+            e = self.tail_of(op, fr, boxes)
+            if e is not None:  # 직전 차(긴 차)의 뒷부분
+                for t in c: self.emitted[t] = e
+                e["tail_merged"] = e.get("tail_merged", 0) + 1
+                self.log(f"긴 차 뒷부분 합침: 프레임 {fr} {op} → 이벤트 {e['no']}")
+                return
             self.n_events += 1
             ev = dict(no=self.n_events, frame=int(fr), op=op, emit_frame=int(now_f), emit_wall=time.time(),
                       decision=None, reason="", marks={}, mark_s=None, decided_wall=None, n_crops=None, snapshot=None,
-                      boxes=self.chain_boxes(c))
+                      boxes=boxes)
+            if boxes: ev["span"] = (min(boxes), max(boxes), boxes[max(boxes)])  # boxes 는 클립 저장 뒤 비워지므로 따로 둔다
             self.events.append(ev)
         for t in c: self.emitted[t] = ev
         cs = self.crops_for(c)
@@ -466,7 +676,8 @@ class Counter:
     def evaluate(self, now_f, flush=False):
         T, alive = self.piece_tables()
         if not alive: return
-        chains = build_chains(T, self.max_gap * self.fps, self.link_r, (self.side, self.occl_gap * self.fps, self.occl_r), self.still, self.occl_min_dx)
+        chains = build_chains(T, self.max_gap * self.fps, self.link_r, (self.side, self.occl_gap * self.fps, self.occl_r, getattr(self, "occl_rf", 0.0),
+                                                                     getattr(self, "ov_f", 0), getattr(self, "ov_r", 0)), self.still, self.occl_min_dx)
         wait_f = (max(self.max_gap, self.occl_gap) + self.finalize) * self.fps
         for c in chains:
             done = [self.emitted[t] for t in c if t in self.emitted]

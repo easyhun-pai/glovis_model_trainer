@@ -88,3 +88,20 @@ desktop.ini
 # ── 로컬 전용 설정 ──
 .env
 .claude/settings.local.json
+
+# ── 2026-12 추가 ──
+# 모델: 다른 PC 에서 바로 쓰도록 _model_/ 과 count/models (엔진·백업 포함) 도 저장소에 포함
+# mobileclip_blt.ts(600MB) 는 Git LFS (.gitattributes)
+!_model_/**/*.pt
+!_model_/**/*.engine
+!_model_/**/*.ts
+!count/models/*.engine
+!count/models/backup/**/*.pt
+*.bad
+
+# 현장 자료·고객 자료 (공개 저장소라 제외): 문서·보고 엑셀·현장 DB 사본, 현장 작업 기록
+docs/
+CLAUDE/
+
+# LibreOffice 잠금 파일
+.~lock.*

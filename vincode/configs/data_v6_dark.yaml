@@ -1,0 +1,29 @@
+# v6 (2026-12-09): data_combined + 2026-12-07 4-camera NVR batch (web review) + low-light copies.
+#
+#   v6_261207 : 12-07 site NVR frames (cam1-4), session split.
+#               train = all sessions except 14:30 / 15:10, valid = 20261207_143000, test = 20261207_151000 (Tesla passes)
+#   v6_dark   : synthetic low-light copies of field train positives (make_dark.py):
+#               bright labels -> label mean 12-45, already-dark labels x0.4-0.8, + noise / slight motion blur.
+#               Train only. Never put darkened copies of eval sessions here.
+#
+# data_combined.yaml is unchanged; this file adds the new buckets on top of it.
+train:
+  - train/images/v1_roboflow
+  - valid/images/v1_roboflow
+  - test/images/v1_roboflow
+  - train/images/v2_visolabel
+  - train/images/v4_260701
+  - train/images/v5_260731
+  - train/images/v6_261207
+  - train/images/v6_dark
+val:
+  - valid/images/v2_visolabel
+  - valid/images/v4_260701
+  - valid/images/v6_261207
+test:
+  - test/images/v2clean
+  - test/images/v5_260731
+  - test/images/v6_261207
+
+nc: 1
+names: ['Barcode Sticker']

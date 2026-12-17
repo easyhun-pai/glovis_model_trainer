@@ -143,7 +143,10 @@ def open_capture(src, decoder="auto", log=print):
         elif decoder != "auto":
             log("ffmpeg 가 설치돼 있지 않습니다 (PATH)"); return None, decoder
     s = int(src) if str(src).isdigit() else src
-    cap = cv2.VideoCapture(s, cv2.CAP_FFMPEG) if isinstance(s, str) else cv2.VideoCapture(s)
+    if isinstance(s, str) and "://" in s and hasattr(cv2, "CAP_PROP_READ_TIMEOUT_MSEC"):  # 네트워크 스트림: 열기 10초·읽기 5초 제한 (멈춘 채 대기 방지, 현장 [vincode] stall 패치)
+        cap = cv2.VideoCapture(s, cv2.CAP_FFMPEG, [cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 10000, cv2.CAP_PROP_READ_TIMEOUT_MSEC, 5000])
+    else:
+        cap = cv2.VideoCapture(s, cv2.CAP_FFMPEG) if isinstance(s, str) else cv2.VideoCapture(s)
     return (cap if cap.isOpened() else None), "opencv"
 
 

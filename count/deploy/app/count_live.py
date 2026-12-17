@@ -33,7 +33,7 @@ from line_setup import setup_line, _font  # noqa: E402
 from storage import EventDB, FrameBuffer, MediaWriter  # noqa: E402
 from ffdec import open_capture, FrameSelector  # noqa: E402
 
-APP_VERSION = "1.2-rc3"
+APP_VERSION = "1.2-rc7"
 
 OP_KO = {"load": "선적", "unload": "하역"}
 DEC_KO = {"cargo": "화물", "exclude": "제외"}
@@ -95,14 +95,14 @@ class Stream(threading.Thread):
                 if self.is_file: log(f"영상 파일을 열 수 없음: {self.src}"); break
                 log("카메라 연결 실패, 5초 뒤 재시도"); time.sleep(5); continue
             if not first: self.reconnects += 1; self.gap = True; log(f"카메라 재접속 ({self.reconnects}회)")
-            jump = not first; first = False; fail = 0; tf0 = time.perf_counter()
+            jump = not first; first = False; fail = 0; tf0 = time.perf_counter(); t_ok = tf0
             while not self.stop:
                 ok, img = cap.read()
                 if not ok:
                     fail += 1
-                    if self.is_file or fail > 25: break
+                    if self.is_file or fail > 25 or time.perf_counter() - t_ok > 8: break  # 8초 동안 프레임이 없으면 재접속 (현장 [vincode] stall 패치)
                     time.sleep(0.04); continue
-                fail = 0; now = time.perf_counter()
+                fail = 0; now = time.perf_counter(); t_ok = now
                 if self.size is None: self.size = (img.shape[1], img.shape[0])
                 if self.is_file:
                     fi = int(cap.get(cv2.CAP_PROP_POS_FRAMES)) - 1
@@ -178,7 +178,8 @@ class View:
         self.hud = cv2.cvtColor(np.asarray(im), cv2.COLOR_RGB2BGR); self.key = key
         return self.hud
 
-    def show(self, img, vis, counts, fps, drop):
+    def render(self, img, vis):
+        """이 보기 크기로 줄인 화면 + 기준선 + 차량 박스."""
         v = cv2.resize(img, self.size, interpolation=cv2.INTER_LINEAR)
         cv2.line(v, self.A, self.B, (255, 230, 0), 2, cv2.LINE_AA)
         for tid, (x1, y1, x2, y2), ev in vis:
@@ -187,6 +188,10 @@ class View:
             cv2.rectangle(v, p1, p2, col, 2)
             lab = f"#{ev.get('id', '')} {'CARGO' if dec == 'cargo' else 'EXCL' if dec == 'exclude' else '...'}" if ev else f"{tid}"
             cv2.putText(v, lab, (p1[0] + 3, max(14, p1[1] - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.55, col, 2, cv2.LINE_AA)
+        return v
+
+    def show(self, img, vis, counts, fps, drop):
+        v = self.render(img, vis)
         h = self._hud(counts, fps, drop); hh, hw = h.shape[:2]
         H_, W_ = v.shape[:2]; roi = v[H_ - hh - 10:H_ - 10, W_ - hw - 10:W_ - 10]  # 오른쪽 아래 (위쪽은 카메라 시각 표시); cv2.addWeighted(h, 0.85, roi, 0.15, 0, roi)
         cv2.imshow("COUNT", v)
@@ -254,6 +259,11 @@ def main():
     log(f"실행 중 (장치: {'GPU' if cnt.device == 0 else 'CPU — 실시간 처리가 어려울 수 있음'}, "
         f"차량 탐지 {'TensorRT' if cnt.det_trt else 'PyTorch'} {cnt.imgsz[0]}x{cnt.imgsz[1]}, 표식 {'TensorRT' if cnt.mark_trt else 'PyTorch'})")
     view = View(W, H, cfg.get("display_width", 1280), saved["line"]) if show else None
+    # live.jpg: COUNT 가 보는 화면(기준선·박스)을 VIN 대시보드 램프 화면용으로 주기적으로 저장 (창 유무와 무관, 현장 [vincode] 패치)
+    live_every = float(cfg.get("live_every_s", 0.5))
+    live = View(W, H, cfg.get("live_width", 960), saved["line"]) if live_every > 0 else None
+    live_path = log_dir / "live.jpg"; t_live = 0.0
+    hide_f = float(cfg.get("hide_counted_s", 3.0)) * fps
     stream.go.set()
 
     t_run = time.time()
@@ -267,6 +277,8 @@ def main():
             fi, img = x
             if a.max_seconds and (fi - first[0]) / fps > a.max_seconds: break
             vis = cnt.process(fi, img); n_fps += 1
+            if hide_f:  # 이미 센 차는 통과 hide_counted_s 초 뒤 화면에서 숨김 (가려질 때 번호가 서 있는 차로 넘어가 라벨이 남는 것 방지, 카운트와 무관)
+                vis = [v for v in vis if not (v[2] and fi - v[2].get("frame", fi) > hide_f)]
             now = time.time()
             if now - t_fps >= 2: cur_fps = n_fps / (now - t_fps); n_fps = 0; t_fps = now
             rc, dr = (stream.received - stream.skipped) - drop0[0], stream.dropped - drop0[1]
@@ -275,6 +287,14 @@ def main():
                 t_stat = now; drop0 = (stream.received - stream.skipped, stream.dropped)
                 media.status(dict(running=True, fps_camera=round(fps, 2), fps_processed=round(cur_fps, 2), drop_pct=round(drop, 1),
                                 reconnects=stream.reconnects, device="GPU" if cnt.device == 0 else "CPU"))
+            if live and now - t_live >= live_every:
+                t_live = now
+                ok, jpg = cv2.imencode(".jpg", live.render(img, vis), [cv2.IMWRITE_JPEG_QUALITY, 80])
+                if ok:
+                    try:
+                        tmp = live_path.with_suffix(".tmp"); tmp.write_bytes(jpg.tobytes()); os.replace(tmp, live_path)
+                    except OSError:
+                        pass
             if view and view.show(img, vis, media.today, cur_fps, drop): break
     except KeyboardInterrupt:
         pass

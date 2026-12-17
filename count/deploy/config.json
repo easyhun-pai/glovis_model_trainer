@@ -34,8 +34,7 @@
     "min_travel": 300,
     "occl_r": 800,
     "max_gap_s": 1.5,
-    "occl_gap_s": 1.0,
-    "min_gap_s": 3.0,
+        "min_gap_s": 3.0,
     "dup_gap_s": 0.6,
     "finalize_s": 0.7,
     "u_range": [
@@ -49,6 +48,21 @@
     "pad_x": 0.06,
     "pad_top": 0.3,
     "mark_conf": 0.5,
-    "mark_min_crops": 2
+    "mark_min_crops": 2,
+    "mark_follow": 1,
+    "mark_same_kind": 1,
+    "mark_min_crops_kind": {"number": 3},
+    "seg_frac": 0.5,
+    "seg_frames": 3,
+    "seg_window_s": 1.0,
+    "occl_v": 600,
+    "occl_gap_s": 1.5,
+    "occl_overlap_s": 0.3,
+    "gap_extrap": 1,
+    "piece_cross": 1,
+    "tail_merge_s": 8.0,
+    "tail_birth_s": 2.5,
+    "tail_in": 0.7,
+    "tail_bottom": 0.35
   }
 }

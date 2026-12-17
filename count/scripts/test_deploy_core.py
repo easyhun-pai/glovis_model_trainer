@@ -220,6 +220,89 @@ def d9():
     return same and r_old == r_new and any(r_new), dict(pieces=len(T1), alive=len(a1), replay_frames=sum(r_new))
 
 
+def d10():
+    """도교 구간 제한: 선(세로, y 0~800) 구간 위를 지나는 차는 세고, 구간 끝 너머(u 1.05, u_range 안)를 지나는 차는 안 센다."""
+    out = {}
+    for seg in (0.0, 0.5):
+        got = []
+        for y2 in (600, 840):
+            C = stub_counter(); C.LB = np.array([1280., 800.]); C.AB = C.LB - C.LA
+            C.seg_frac, C.seg_frames, C.seg_window = seg, 3, 1.0
+            for i in range(60):
+                x = 300 + 30 * i; rt = C.raw.get(1) or C.raw.setdefault(1, core.RawTrack(1))
+                rt.add((i, 2, 0.9, x, y2 - 400, x + 500, y2), C.split_x); C.evaluate(i)
+            C.evaluate(10**6, flush=True); got.append(len(C.events))
+        out[seg] = got
+    return out == {0.0: [1, 1], 0.5: [1, 0]}, out
+
+
+def d11():
+    """처리 멈칫 중 통과: 선(x 1280) 앞에서 오던 차가 멈칫 직전에 끊김(선 뒤 조각 없음) / 멈칫 직후 선 뒤에서만 보임(선 앞 조각 없음).
+    gap_extrap 켜면 각각 1대, 끄면 0대. 멈칫 없이 선 앞에서 그냥 사라진 차는 켜도 0대."""
+    import collections
+    def run_post(ext):  # 멈칫 직후 선 뒤에서만 보이는 차
+        C = stub_counter(); C.pframes = collections.deque(maxlen=1000); C.seg_gap = 0.25
+        C.gap_extrap, C.extrap_f, C.extrap_v, C.extrap_k, C.piece_cross = ext, 0, 0, 1.0, False
+        for i in range(80):
+            if 25 <= i < 50: continue
+            C.pframes.append(i)
+            x = 2100 - 30 * i
+            if i >= 50:
+                rt = C.raw.get(1) or C.raw.setdefault(1, core.RawTrack(1))
+                rt.add((i, 2, 0.9, x - 250, 600, x + 250, 1000), C.split_x)
+            C.evaluate(i)
+        C.evaluate(10**6, flush=True); return len(C.events)
+    def run_pre(ext, stall):
+        C = stub_counter(); C.pframes = collections.deque(maxlen=1000); C.seg_gap = 0.25
+        C.gap_extrap, C.extrap_f, C.extrap_v, C.extrap_k, C.piece_cross = ext, 0, 0, 1.0, False
+        for i in range(80):
+            if stall and 25 <= i < 50: continue
+            C.pframes.append(i)
+            x = 2100 - 30 * i  # i=24 에서 x 1380 (선 앞), 멈칫 동안 선을 넘음
+            if i < 25:
+                rt = C.raw.get(1) or C.raw.setdefault(1, core.RawTrack(1))
+                rt.add((i, 2, 0.9, x - 250, 600, x + 250, 1000), C.split_x)
+            C.evaluate(i)
+        C.evaluate(10**6, flush=True); return len(C.events)
+    out = dict(pre_off=run_pre(False, True), pre_on=run_pre(True, True), post_off=run_post(False), post_on=run_post(True), vanish_on=run_pre(True, False))
+    return out == dict(pre_off=0, pre_on=1, post_off=0, post_on=1, vanish_on=0), out
+
+
+def d12():
+    """rc6 표식은 차와 같이 움직일 때만: 차가 x 400→1000 으로 가는 동안 크롭 4장.
+    진짜 경광등(차 기준 같은 자리) → 남음 / 화면 고정 표지판(1300,452) → 빠짐 / 반대로 가는 다른 차 경광등 → 빠짐 / 차가 안 움직이면 비교할 수 없어 rc5 처럼 남김."""
+    def D_of(mark):  # mark(i, bx1) → (gx, gy)
+        D = []
+        for i, bx1 in enumerate((400, 600, 800, 1000)):
+            w = 700; gx, gy = mark(i, bx1)
+            D.append((i, 1, 0.8, gx, gy, bx1, bx1 + w, w, (gx - bx1) / w, (gy - 460) / 600))
+        return D
+    own = D_of(lambda i, b: (b + 350, 440)); static = D_of(lambda i, b: (1300, 452)); other = D_of(lambda i, b: (1500 - 250 * i, 440))
+    still = [(i, 1, 0.8, 750, 440, 400, 1100, 700, 0.5, -0.03) for i in range(4)]
+    out = {k: len(core.moving_marks(D)) for k, D in dict(own=own, static=static, other=other, still=still).items()}
+    return out == dict(own=4, static=0, other=0, still=4), out
+
+
+def d13():
+    """#400 순간이동: 선(x 1280) 왼쪽에 서 있던 넓은 박스가 12프레임 놓쳤다가 오른쪽에서 다시 잡힘 (같은 id).
+    jump_split 끄면 그 점프로 선을 넘어 1대, 켜면 0대. 정상 차(30px/프레임)가 선 앞에서 14프레임 놓쳤다 이어 가면 켜도 1대."""
+    def run(jump, ghost):
+        C = stub_counter(); C.jump = (0.2 * C.fps, C.link_r, C.still) if jump else None
+        for i in range(0, 120, 2):
+            if ghost:
+                if 24 < i < 36 or i > 60: C.evaluate(i); continue
+                x = 900 if i <= 24 else 1700; box = (x - 300, 700, x + 300, 1000)
+            else:
+                if 20 < i < 34: C.evaluate(i); continue
+                x = 400 + 30 * i; box = (x - 250, 600, x + 250, 1000)
+            rt = C.raw.get(1) or C.raw.setdefault(1, core.RawTrack(1))
+            rt.add((i, 2, 0.9, *box), C.split_x, C.jump)
+            C.evaluate(i)
+        C.evaluate(10**6, flush=True); return len(C.events)
+    out = dict(ghost_off=run(False, True), ghost_on=run(True, True), car_off=run(False, False), car_on=run(True, False))
+    return out == dict(ghost_off=1, ghost_on=0, car_off=1, car_on=1), out
+
+
 if __name__ == "__main__":
     ok = True
     n0, n1 = d1(); r = (n0, n1) == (1, 2); ok &= r
@@ -241,6 +324,14 @@ if __name__ == "__main__":
         print(f"D8 FFmpeg 디코더 프레임 복제·버림 끔: {r}  {args}")
     r, info = d9(); ok &= r
     print(f"D9 통과 판정 입력 numpy 경로 = pandas 경로, 재전송 감지 uint8 = float32: {r}  {info}")
+    r, info = d10(); ok &= r
+    print(f"D10 도교 구간 제한 (구간 위 통과는 셈, 구간 끝 너머 통과는 안 셈, 끄면 둘 다 셈): {r}  {info}")
+    r, info = d11(); ok &= r
+    print(f"D11 처리 멈칫 중 통과 (멈칫 직전 끊김·직후 등장은 연장해서 셈, 멈칫 없이 사라진 차는 안 셈): {r}  {info}")
+    r, info = d12(); ok &= r
+    print(f"D12 표식은 차와 같이 움직일 때만 (화면 고정 표지판·엇갈린 차 경광등은 빠짐, 정지 차는 rc5 대로): {r}  {info}")
+    r, info = d13(); ok &= r
+    print(f"D13 놓쳤다 멀리서 다시 잡힌 박스는 새 조각 (#400 벽면 박스 점프는 안 셈, 놓쳤다 이어 가는 차는 셈): {r}  {info}")
     if "--gpu" in sys.argv:
         res = d6()
         if res is None: print("D6 GPU 없음 — 건너뜀")

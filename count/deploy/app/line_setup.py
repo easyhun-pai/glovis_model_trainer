@@ -12,7 +12,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-WIN = "COUNT - 기준선 설정"
+WIN = "COUNT - line setup"   # 영문: 리눅스 OpenCV(Qt)는 한글 이름 창에 마우스가 안 붙음 (현장 패치)
 
 
 FONT_CANDIDATES = (
@@ -119,6 +119,6 @@ def setup_line(frame, saved=None, timeout_s=15):
         if cv2.getWindowProperty(WIN, cv2.WND_PROP_VISIBLE) < 1: k = 27
         if k == 27: cv2.destroyWindow(WIN); return None
         if k in (ord("r"), ord("R")): st.update(mode="p1", pts=[], line=None, yard=None)
-        if k in (13, 32) and m in ("confirm", "check"): break
+        if k in (10, 13, 32, 141) and m in ("confirm", "check"): break   # 일부 리눅스에서 Enter 가 10 또는 141(키패드) (현장 패치)
     cv2.destroyWindow(WIN)
     return dict(line=[[round(float(v), 1) for v in p] for p in st["line"]], yard_side=int(st["yard"]), frame_size=[W, H])
